@@ -1,0 +1,151 @@
+#!/bin/bash
+set -euo pipefail
+exec > >(tee -a /var/log/mad-bootstrap.log) 2>&1
+
+echo "[mad-bootstrap] starting at $(date -u)"
+
+dnf install -y openldap-clients jq awscli unzip nc
+
+DIRECTORY_DOMAIN="${directory_domain}"
+OU_SHORT="${ou_short}"
+DC_CHAIN="${dc_chain}"
+ADMIN_SECRET_ARN="${admin_secret_arn}"
+SERVICE_ACCOUNT_SECRET_ARN="${service_account_secret_arn}"
+SERVICE_ACCOUNT_NAME="${service_account_name}"
+CREATE_SERVICE_ACCOUNT="${create_service_account}"
+DEFAULT_USER_SECRET_ARN="${default_user_secret_arn}"
+REGION="${region}"
+STOP_AFTER_APPLY="${stop_after_apply}"
+
+mkdir -p /etc/mad-bootstrap
+
+cat > /etc/mad-bootstrap/users.ldif <<'LDIF_EOF'
+${ldif_content}
+LDIF_EOF
+
+cat > /usr/local/bin/run-ldif.sh <<SCRIPT_EOF
+#!/bin/bash
+set -euo pipefail
+exec > >(tee -a /var/log/mad-bootstrap.log) 2>&1
+
+DIRECTORY_DOMAIN="${directory_domain}"
+OU_SHORT="${ou_short}"
+DC_CHAIN="${dc_chain}"
+DIRECTORY_ID="${directory_id}"
+ADMIN_SECRET_ARN="${admin_secret_arn}"
+SERVICE_ACCOUNT_SECRET_ARN="${service_account_secret_arn}"
+SERVICE_ACCOUNT_NAME="${service_account_name}"
+CREATE_SERVICE_ACCOUNT="${create_service_account}"
+DEFAULT_USER_SECRET_ARN="${default_user_secret_arn}"
+REGION="${region}"
+
+ADMIN_JSON=\$(aws secretsmanager get-secret-value \
+  --region "\$REGION" \
+  --secret-id "\$ADMIN_SECRET_ARN" \
+  --query SecretString --output text)
+ADMIN_USER=\$(echo "\$ADMIN_JSON" | jq -r .username)
+ADMIN_PASS=\$(echo "\$ADMIN_JSON" | jq -r .password)
+
+ADMIN_DN="\$ADMIN_USER@\$DIRECTORY_DOMAIN"
+LDAP_URI="ldap://\$DIRECTORY_DOMAIN"
+
+echo "[run-ldif] applying users LDIF as \$ADMIN_DN over plain LDAP"
+ldapmodify -c -H "\$LDAP_URI" -D "\$ADMIN_DN" -w "\$ADMIN_PASS" \
+  -f /etc/mad-bootstrap/users.ldif || rc=\$?
+echo "[run-ldif] users LDIF rc=\$${rc:-0} (rc=68 'Already exists' is benign with -c)"
+
+if [ "\$CREATE_SERVICE_ACCOUNT" = "true" ]; then
+  SVC_JSON=\$(aws secretsmanager get-secret-value \
+    --region "\$REGION" \
+    --secret-id "\$SERVICE_ACCOUNT_SECRET_ARN" \
+    --query SecretString --output text)
+  SVC_USER=\$(echo "\$SVC_JSON" | jq -r .username)
+  SVC_PASS=\$(echo "\$SVC_JSON" | jq -r .password)
+  SVC_DN="cn=\$SVC_USER,OU=Users,OU=\$OU_SHORT,DC=\$DC_CHAIN"
+
+  cat > /etc/mad-bootstrap/service-account.ldif <<SVC_EOF
+dn: \$SVC_DN
+changetype: add
+objectClass: top
+objectClass: person
+objectClass: organizationalPerson
+objectClass: user
+cn: \$SVC_USER
+sAMAccountName: \$SVC_USER
+name: \$SVC_USER
+userPrincipalName: \$SVC_USER@\$DIRECTORY_DOMAIN
+SVC_EOF
+
+  echo "[run-ldif] creating service account \$SVC_DN (disabled, no password)"
+  ldapmodify -c -H "\$LDAP_URI" -D "\$ADMIN_DN" -w "\$ADMIN_PASS" \
+    -f /etc/mad-bootstrap/service-account.ldif || true
+
+  echo "[run-ldif] setting service-account password via ds reset-user-password"
+  aws ds reset-user-password \
+    --region "\$REGION" \
+    --directory-id "\$DIRECTORY_ID" \
+    --user-name "\$SVC_USER" \
+    --new-password "\$SVC_PASS"
+
+  cat > /etc/mad-bootstrap/service-account-membership.ldif <<SVC2_EOF
+dn: CN=AWS Delegated Administrators,OU=AWS Delegated Groups,DC=\$DC_CHAIN
+changetype: modify
+add: member
+member: \$SVC_DN
+SVC2_EOF
+
+  echo "[run-ldif] adding service account to AWS Delegated Administrators"
+  ldapmodify -c -H "\$LDAP_URI" -D "\$ADMIN_DN" -w "\$ADMIN_PASS" \
+    -f /etc/mad-bootstrap/service-account-membership.ldif || true
+fi
+
+echo "[run-ldif] resetting passwords for seeded users to default"
+DEFAULT_USER_PASS=\$(aws secretsmanager get-secret-value \
+  --region "\$REGION" \
+  --secret-id "\$DEFAULT_USER_SECRET_ARN" \
+  --query SecretString --output text | jq -r .password)
+
+# Extract cn values from blocks whose objectClass includes 'user', skipping the service account.
+mapfile -t SEEDED_USERS < <(awk '
+  BEGIN { RS=""; FS="\n" }
+  {
+    is_user = 0; cn = ""
+    for (i=1; i<=NF; i++) {
+      if (\$i ~ /^objectClass:[[:space:]]*user[[:space:]]*$/) is_user = 1
+      if (\$i ~ /^cn:[[:space:]]+/ && cn == "") {
+        cn = \$i; sub(/^cn:[[:space:]]+/, "", cn)
+      }
+    }
+    if (is_user && cn != "") print cn
+  }
+' /etc/mad-bootstrap/users.ldif | sort -u)
+
+for u in "\$${SEEDED_USERS[@]}"; do
+  if [ "\$u" = "\$SERVICE_ACCOUNT_NAME" ]; then
+    continue
+  fi
+  echo "[run-ldif]   reset \$u"
+  aws ds reset-user-password \
+    --region "\$REGION" \
+    --directory-id "\$DIRECTORY_ID" \
+    --user-name "\$u" \
+    --new-password "\$DEFAULT_USER_PASS" || echo "[run-ldif]   reset \$u failed (continuing)"
+done
+
+echo "[run-ldif] done at \$(date -u)"
+SCRIPT_EOF
+
+chmod 0755 /usr/local/bin/run-ldif.sh
+
+/usr/local/bin/run-ldif.sh
+
+if [ "$STOP_AFTER_APPLY" = "true" ]; then
+  TOKEN=$(curl -sS -X PUT "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 60")
+  INSTANCE_ID=$(curl -sS -H "X-aws-ec2-metadata-token: $TOKEN" \
+    http://169.254.169.254/latest/meta-data/instance-id)
+  echo "[mad-bootstrap] stopping self ($INSTANCE_ID)"
+  aws ec2 stop-instances --region "$REGION" --instance-ids "$INSTANCE_ID" || true
+fi
+
+echo "[mad-bootstrap] complete at $(date -u)"
